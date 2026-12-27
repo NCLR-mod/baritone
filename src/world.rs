@@ -35,9 +35,38 @@ pub fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+/// Cached client-world block/fluid data kept across path searches (Baritone `ChunkCache` subset).
+#[derive(Default)]
+pub struct ChunkCache {
+    pub dimension: String,
+    pub blocks: HashMap<Pos, Option<BlockState>>,
+    pub names: HashMap<Pos, Option<String>>,
+    pub fluids: HashMap<Pos, FluidKind>,
+    pub dirty: bool,
+}
+
+impl ChunkCache {
+    pub fn clear(&mut self, dimension: &str) {
+        self.dimension = dimension.to_owned();
+        self.blocks.clear();
+        self.names.clear();
+        self.fluids.clear();
+    }
+
+    pub fn maybe_trim(&mut self) {
+        if self.blocks.len() > 300_000 {
+            self.blocks.clear();
+            self.names.clear();
+            self.fluids.clear();
+        }
+    }
+}
+
 pub struct World<'a> {
     pub host: &'a dyn ClientHost,
     pub level: LevelRef,
+    pub cache: Option<&'a mut ChunkCache>,
+    pub avoid: HashSet<String>,
     stand_free: HashMap<Pos, bool>,
     space_free: HashMap<Pos, bool>,
     floor: HashMap<Pos, bool>,
@@ -50,9 +79,15 @@ pub struct World<'a> {
 
 impl<'a> World<'a> {
     pub fn new(host: &'a dyn ClientHost, level: LevelRef) -> Self {
+        Self::new_with_cache(host, level, None)
+    }
+
+    pub fn new_with_cache(host: &'a dyn ClientHost, level: LevelRef, cache: Option<&'a mut ChunkCache>) -> Self {
         Self {
             host,
             level,
+            cache,
+            avoid: HashSet::new(),
             stand_free: HashMap::new(),
             space_free: HashMap::new(),
             floor: HashMap::new(),
@@ -136,6 +171,12 @@ impl<'a> World<'a> {
         if let Some(v) = self.fluid.get(&pos) {
             return *v;
         }
+        if let Some(cache) = self.cache.as_deref() {
+            if let Some(v) = cache.fluids.get(&pos) {
+                self.fluid.insert(pos, *v);
+                return *v;
+            }
+        }
         let kind = match self.level.fluid_state(self.host, pos) {
             None => FluidKind::None,
             Some(f) if f.is_empty() => FluidKind::None,
@@ -151,6 +192,9 @@ impl<'a> World<'a> {
             }
         };
         self.fluid.insert(pos, kind);
+        if let Some(cache) = self.cache.as_deref_mut() {
+            cache.fluids.insert(pos, kind);
+        }
         kind
     }
 
@@ -167,7 +211,20 @@ impl<'a> World<'a> {
         if let Some(v) = self.states.get(&pos) {
             return *v;
         }
-        let state = self.level.block_state(self.host, pos);
+        let mut state = None;
+        let mut hit = false;
+        if let Some(cache) = self.cache.as_deref() {
+            if let Some(v) = cache.blocks.get(&pos) {
+                state = *v;
+                hit = true;
+            }
+        }
+        if !hit {
+            state = self.level.block_state(self.host, pos);
+            if let Some(cache) = self.cache.as_deref_mut() {
+                cache.blocks.insert(pos, state);
+            }
+        }
         self.states.insert(pos, state);
         state
     }
@@ -231,9 +288,60 @@ impl<'a> World<'a> {
         if let Some(v) = self.names.get(&pos) {
             return v.clone();
         }
+        if let Some(cache) = self.cache.as_deref() {
+            if let Some(v) = cache.names.get(&pos) {
+                self.names.insert(pos, v.clone());
+                return v.clone();
+            }
+        }
         let name = self.level.block(self.host, pos).map(|k| k.id(self.host));
         self.names.insert(pos, name.clone());
+        if let Some(cache) = self.cache.as_deref_mut() {
+            cache.names.insert(pos, name.clone());
+        }
         name
+    }
+
+    pub fn is_ladder(&mut self, pos: Pos) -> bool {
+        self.name_at(pos)
+            .map(|n| {
+                let n = block_id_of(&n);
+                n.ends_with("_ladder") || n == "minecraft:vine" || n == "minecraft:scaffolding"
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn is_water(&mut self, pos: Pos) -> bool {
+        self.fluid_kind(pos) == FluidKind::Water
+    }
+
+    /// Whether the block state string carries a matching block-state property (`[axis=y]`).
+    pub fn state_name_with_props(&mut self, pos: Pos) -> Option<String> {
+        let state = self.block_state(pos)?;
+        self.host.block_state_string(state)
+    }
+
+    pub fn block_matches(&mut self, pos: Pos, targets: &[String]) -> bool {
+        if let Some(name) = self.state_name_with_props(pos) {
+            if matches_target_ext(self.host, &name, targets) {
+                return true;
+            }
+        }
+        if let Some(name) = self.name_at(pos) {
+            if matches_target_ext(self.host, &name, targets) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_avoided(&mut self, pos: Pos) -> bool {
+        if self.avoid.is_empty() {
+            return false;
+        }
+        let avoid: Vec<String> = self.avoid.iter().cloned().collect();
+        let Some(name) = self.name_at(pos) else { return false };
+        targets_match_any(self.host, &name, &avoid)
     }
 
 
@@ -391,20 +499,16 @@ impl<'a> World<'a> {
             let name = if let Some(cached) = state_names.get(&id) {
                 cached.clone()
             } else {
-                let n = self
-                    .host
-                    .block_state_from_id(id)
-                    .and_then(|state| self.host.block_state_string(state));
+                let state = self.host.block_state_from_id(id);
+                let n = state.and_then(|s| self.host.block_state_string(s));
                 state_names.insert(id, n.clone());
                 n
             };
             let Some(name) = name else { continue };
-            if !matches_target(&name, targets) || blacklist.contains(p) {
-                continue;
-            }
-            if !self.adjacent_standable(*p) {
-                continue;
-            }
+            if blacklist.contains(p) { continue; }
+            if !matches_target_ext(self.host, &name, targets) { continue; }
+            if self.is_avoided(*p) { continue; }
+            if !self.adjacent_standable(*p) { continue; }
             let dx = (p[0] - center[0]) as f64;
             let dy = (p[1] - center[1]) as f64;
             let dz = (p[2] - center[2]) as f64;
@@ -430,4 +534,90 @@ pub fn matches_target(id: &str, targets: &[String]) -> bool {
             short == t
         }
     })
+}
+
+pub fn block_id_of(state_or_id: &str) -> String {
+    let base = state_or_id.split('[').next().unwrap_or(state_or_id).trim();
+    base.to_ascii_lowercase()
+}
+
+/// Baritone-style target aliases: short ore/block names expand to common vanilla block ids.
+pub fn expand_alias(target: &str) -> Vec<String> {
+    let t = target.trim().to_ascii_lowercase();
+    if t.starts_with('#') || t.contains(':') || t.contains('[') {
+        return vec![t];
+    }
+    let map: &[(&str, &[&str])] = &[
+        ("diamond", &["minecraft:diamond_ore", "minecraft:deepslate_diamond_ore"]),
+        ("iron", &["minecraft:iron_ore", "minecraft:deepslate_iron_ore"]),
+        ("gold", &["minecraft:gold_ore", "minecraft:deepslate_gold_ore", "minecraft:nether_gold_ore"]),
+        ("coal", &["minecraft:coal_ore", "minecraft:deepslate_coal_ore"]),
+        ("redstone", &["minecraft:redstone_ore", "minecraft:deepslate_redstone_ore"]),
+        ("lapis", &["minecraft:lapis_ore", "minecraft:deepslate_lapis_ore"]),
+        ("emerald", &["minecraft:emerald_ore", "minecraft:deepslate_emerald_ore"]),
+        ("copper", &["minecraft:copper_ore", "minecraft:deepslate_copper_ore"]),
+        ("quartz", &["minecraft:nether_quartz_ore"]),
+        ("netherite", &["minecraft:ancient_debris"]),
+        ("debris", &["minecraft:ancient_debris"]),
+        ("log", &["minecraft:oak_log", "minecraft:spruce_log", "minecraft:birch_log", "minecraft:jungle_log", "minecraft:acacia_log", "minecraft:dark_oak_log", "minecraft:mangrove_log", "minecraft:cherry_log"]),
+        ("planks", &["minecraft:oak_planks", "minecraft:spruce_planks", "minecraft:birch_planks", "minecraft:jungle_planks", "minecraft:acacia_planks", "minecraft:dark_oak_planks"]),
+        ("crop", &["minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots"]),
+        ("ore", &["#minecraft:ores"]),
+    ];
+    for (alias, ids) in map {
+        if t == *alias {
+            return ids.iter().map(|s| s.to_string()).collect();
+        }
+    }
+    vec![t]
+}
+
+pub fn normalize_target(target: &str) -> Vec<String> {
+    expand_alias(target)
+}
+
+/// Extends `matches_target` with tags (`#namespace:tag`), namespaces, aliases and block-state
+/// properties (`oak_log[axis=y]`).
+pub fn matches_target_ext(host: &dyn ClientHost, state_or_id: &str, targets: &[String]) -> bool {
+    let full = state_or_id.to_ascii_lowercase();
+    let id = block_id_of(&full);
+    let props = full.strip_prefix(&id).unwrap_or("");
+    targets.iter().any(|raw| {
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return false;
+        }
+        for candidate in normalize_target(&t) {
+            if let Some(tag) = candidate.strip_prefix('#') {
+                if let Some(block) = host.block_key(&id) {
+                    if host.block_in_tag(block, tag) == Some(true) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            let (want_id, want_props) = if let Some(idx) = candidate.find('[') {
+                (&candidate[..idx], &candidate[idx..])
+            } else {
+                (candidate.as_str(), "")
+            };
+            let want_full = if want_id.contains(':') {
+                want_id.to_string()
+            } else {
+                format!("minecraft:{want_id}")
+            };
+            if id != want_full && id != want_id {
+                continue;
+            }
+            if !want_props.is_empty() && !props.contains(want_props) && !full.contains(want_props) {
+                continue;
+            }
+            return true;
+        }
+        false
+    })
+}
+
+pub fn targets_match_any(host: &dyn ClientHost, state_or_id: &str, targets: &[String]) -> bool {
+    matches_target_ext(host, state_or_id, targets)
 }

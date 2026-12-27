@@ -1,7 +1,7 @@
 id = "baritone"
 name = "Baritone"
-version = "1.13.1+horizon.2"
-description = "Baritone pathfinding and automation port for Horizon: chat commands (#goto, #mine, #follow, #path, #stop, #pause/#resume, #goal, #thisway, #come, #surface), A* pathfinder with bridging, pillaring, parkour jumps and obstacle breaking."
+version = "1.13.1+horizon.3"
+description = "Baritone pathfinding and automation port for Horizon: IBaritoneProcess-style preempting process stack, full chat command set (#goto/#mine/#follow/#build/#farm/#elytra/#explore/#spiral/#tunnel/#invert/#click/#sel/#waypoints/#home/#gauge/#proc/#monitor/#repack/#reset/#sprint/#free/#hold/#inventory/#getToBlock/#blacklist/#avoid/#protection/#settings), extended goals, ChunkCache, tool/inventory management, physics/fall protection, world path & trail rendering, HUD monitor, config + interactive settings screen + keybinds."
 authors = ["cabaletta and contributors (original Baritone); Horizon port"]
 license = "LGPL-3.0-or-later"
 credits = "Port of cabaletta/baritone (https://github.com/cabaletta/baritone) to the Horizon mod API."

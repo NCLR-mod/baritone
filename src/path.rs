@@ -30,6 +30,17 @@ pub enum Goal {
     YLevel { y: i32 },
     /// Reach within `radius` blocks (3D distance between feet block centre and target block centre).
     Near { x: i32, y: i32, z: i32, radius: f64 },
+    /// Baritone `GoalTwoBlocks`: stand at the block or the block above it.
+    TwoBlocks { x: i32, y: i32, z: i32, upper: bool },
+    CompositeAny(Vec<Goal>),
+    CompositeAll(Vec<Goal>),
+    Inverted(Box<Goal>),
+    /// Stay at least `min_dist` blocks away from every target position (Baritone `GoalRunAway`).
+    RunAway { targets: Vec<Pos>, min_dist: f64 },
+    /// Reach a position adjacent to (or on) the target block (Baritone `GoalGetToBlock`).
+    GetToBlock { x: i32, y: i32, z: i32 },
+    /// Prefer arriving from `dir` (Baritone `GoalStrictDirection`).
+    StrictDirection { x: i32, y: i32, z: i32, dir: i32 },
 }
 
 impl Goal {
@@ -49,41 +60,142 @@ impl Goal {
         Goal::Near { x: p[0], y: p[1], z: p[2], radius }
     }
 
+    pub fn two_blocks(p: Pos) -> Self {
+        Goal::TwoBlocks { x: p[0], y: p[1], z: p[2], upper: true }
+    }
+
+    pub fn get_to_block(p: Pos) -> Self {
+        Goal::GetToBlock { x: p[0], y: p[1], z: p[2] }
+    }
+
     pub fn is_in_goal(&self, pos: Pos) -> bool {
-        match *self {
-            Goal::Block { x, y, z } => pos[0] == x && pos[1] == y && pos[2] == z,
-            Goal::Xz { x, z } => pos[0] == x && pos[2] == z,
-            Goal::YLevel { y } => pos[1] == y,
+        match self {
+            Goal::Block { x, y, z } => pos[0] == *x && pos[1] == *y && pos[2] == *z,
+            Goal::Xz { x, z } => pos[0] == *x && pos[2] == *z,
+            Goal::YLevel { y } => pos[1] == *y,
             Goal::Near { x, y, z, radius } => {
-                let dx = pos[0] as f64 - x as f64;
-                let dy = pos[1] as f64 - y as f64;
-                let dz = pos[2] as f64 - z as f64;
+                let dx = pos[0] as f64 - *x as f64;
+                let dy = pos[1] as f64 - *y as f64;
+                let dz = pos[2] as f64 - *z as f64;
                 dx * dx + dy * dy + dz * dz <= radius * radius
             }
+            Goal::TwoBlocks { x, y, z, upper } => {
+                pos[0] == *x
+                    && pos[2] == *z
+                    && (pos[1] == *y || (*upper && pos[1] == y + 1))
+            }
+            Goal::CompositeAny(goals) => goals.iter().any(|g| g.is_in_goal(pos)),
+            Goal::CompositeAll(goals) => goals.iter().all(|g| g.is_in_goal(pos)),
+            Goal::Inverted(inner) => !inner.is_in_goal(pos),
+            Goal::RunAway { targets, min_dist } => targets.iter().all(|t| {
+                let dx = pos[0] as f64 - t[0] as f64;
+                let dy = pos[1] as f64 - t[1] as f64;
+                let dz = pos[2] as f64 - t[2] as f64;
+                (dx * dx + dy * dy + dz * dz).sqrt() >= *min_dist
+            }),
+            Goal::GetToBlock { x, y, z } => {
+                let dx = (pos[0] - *x).abs();
+                let dy = (pos[1] - *y).abs();
+                let dz = (pos[2] - *z).abs();
+                (dx + dy + dz) <= 1
+            }
+            Goal::StrictDirection { x, y, z, .. } => pos[0] == *x && pos[1] == *y && pos[2] == *z,
         }
     }
 
     pub fn heuristic(&self, pos: Pos) -> f64 {
-        match *self {
+        match self {
             Goal::Block { x, y, z } => {
-                goal_y_level(y, pos[1]) + goal_xz(pos[0] - x, pos[2] - z)
+                goal_y_level(*y, pos[1]) + goal_xz(pos[0] - *x, pos[2] - *z)
             }
-            Goal::Xz { x, z } => goal_xz(pos[0] - x, pos[2] - z),
-            Goal::YLevel { y } => goal_y_level(y, pos[1]),
+            Goal::Xz { x, z } => goal_xz(pos[0] - *x, pos[2] - *z),
+            Goal::YLevel { y } => goal_y_level(*y, pos[1]),
             Goal::Near { x, y, z, radius } => {
-                let h = goal_y_level(y, pos[1]) + goal_xz(pos[0] - x, pos[2] - z);
+                let h = goal_y_level(*y, pos[1]) + goal_xz(pos[0] - *x, pos[2] - *z);
                 (h - radius * COST_HEURISTIC).max(0.0)
+            }
+            Goal::TwoBlocks { x, y, z, upper } => {
+                let dy = if pos[1] == *y {
+                    0.0
+                } else if *upper && pos[1] == y + 1 {
+                    0.0
+                } else if pos[1] < *y {
+                    goal_y_level(*y, pos[1])
+                } else {
+                    goal_y_level(y + if *upper { 1 } else { 0 }, pos[1])
+                };
+                dy + goal_xz(pos[0] - *x, pos[2] - *z)
+            }
+            Goal::CompositeAny(goals) => goals
+                .iter()
+                .map(|g| g.heuristic(pos))
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0),
+            Goal::CompositeAll(goals) => goals.iter().map(|g| g.heuristic(pos)).sum(),
+            Goal::Inverted(inner) => {
+                if !inner.is_in_goal(pos) {
+                    0.0
+                } else {
+                    inner.heuristic(pos).max(COST_HEURISTIC)
+                }
+            }
+            Goal::RunAway { targets, min_dist } => {
+                let mut need: f64 = 0.0;
+                for t in targets {
+                    let dx = pos[0] as f64 - t[0] as f64;
+                    let dy = pos[1] as f64 - t[1] as f64;
+                    let dz = pos[2] as f64 - t[2] as f64;
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    need = need.max((*min_dist - dist).max(0.0));
+                }
+                need * COST_HEURISTIC
+            }
+            Goal::GetToBlock { x, y, z } => {
+                let h = goal_y_level(*y, pos[1]) + goal_xz(pos[0] - *x, pos[2] - *z);
+                (h - WALK_ONE_BLOCK_COST).max(0.0)
+            }
+            Goal::StrictDirection { x, y, z, dir } => {
+                let base = goal_y_level(*y, pos[1]) + goal_xz(pos[0] - *x, pos[2] - *z);
+                // direction ids: 0 down, 1 up, 2 north(-Z), 3 south(+Z), 4 west(-X), 5 east(+X)
+                let on_side = match *dir {
+                    2 => pos[2] < *z,
+                    3 => pos[2] > *z,
+                    4 => pos[0] < *x,
+                    5 => pos[0] > *x,
+                    1 => pos[1] < *y,
+                    _ => pos[1] > *y,
+                };
+                if on_side { base } else { base + 6.0 * COST_HEURISTIC }
             }
         }
     }
 
     pub fn describe(&self) -> String {
-        match *self {
+        match self {
             Goal::Block { x, y, z } => format!("GoalBlock{{x={x},y={y},z={z}}}"),
             Goal::Xz { x, z } => format!("GoalXZ{{x={x},z={z}}}"),
             Goal::YLevel { y } => format!("GoalYLevel{{y={y}}}"),
             Goal::Near { x, y, z, radius } => {
                 format!("GoalNear{{x={x},y={y},z={z},radius={radius}}}")
+            }
+            Goal::TwoBlocks { x, y, z, upper } => {
+                format!("GoalTwoBlocks{{x={x},y={y},z={z},upper={upper}}}")
+            }
+            Goal::CompositeAny(goals) => format!(
+                "GoalCompositeAny[{}]",
+                goals.iter().map(|g| g.describe()).collect::<Vec<_>>().join(", ")
+            ),
+            Goal::CompositeAll(goals) => format!(
+                "GoalCompositeAll[{}]",
+                goals.iter().map(|g| g.describe()).collect::<Vec<_>>().join(", ")
+            ),
+            Goal::Inverted(inner) => format!("GoalInverted[{}]", inner.describe()),
+            Goal::RunAway { targets, min_dist } => {
+                format!("GoalRunAway{{targets={},minDist={min_dist}}}", targets.len())
+            }
+            Goal::GetToBlock { x, y, z } => format!("GoalGetToBlock{{x={x},y={y},z={z}}}"),
+            Goal::StrictDirection { x, y, z, dir } => {
+                format!("GoalStrictDirection{{x={x},y={y},z={z},dir={dir}}}")
             }
         }
     }
@@ -286,9 +398,11 @@ fn reconstruct(nodes: &[Node], mut idx: usize) -> Vec<Pos> {
 /// All one-step movements from `pos`, including Baritone-style block placement, pillar-up,
 /// parkour jumps and breaking blocks that block the way.
 fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
-    let mut out: Vec<(Pos, f64)> = Vec::with_capacity(32);
+    let mut out: Vec<(Pos, f64)> = Vec::with_capacity(40);
     let [x, y, z] = pos;
+    let cfg = crate::settings::get();
     let here_water = world.fluid_kind(pos) == crate::world::FluidKind::Water;
+    let here_ladder = world.is_ladder(pos);
 
     const HORIZ: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
     const DIAG: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
@@ -305,6 +419,8 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
             && world.space_free_cell([t[0], y + 1, t[2]])
             && world.hazard_free(t)
             && world.has_floor(t)
+            && !world.is_avoided(t)
+            && (cfg.allow_water || world.fluid_kind(t) != crate::world::FluidKind::Water)
         {
             let mut cost = WALK_ONE_BLOCK_COST;
             if here_water || world.fluid_kind(t) == crate::world::FluidKind::Water {
@@ -314,7 +430,7 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
         }
 
         // Break a 2-high passage through a wall (or break plants/blocks in the target cell).
-        if world.has_floor(t) && !world.is_lava(t) && !world.is_lava([t[0], y + 1, t[2]]) {
+        if cfg.allow_break && world.has_floor(t) && !world.is_lava(t) && !world.is_lava([t[0], y + 1, t[2]]) {
             let feet = world.cell_clear_cost(t);
             let head = world.cell_clear_cost([t[0], y + 1, t[2]]);
             if let (Some(a), Some(b)) = (feet, head) {
@@ -326,7 +442,9 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
 
         // Bridge to an adjacent cell with no floor: place a block under the target, clicking
         // the side face of the block we are standing on.
-        if current_can_bridge
+        if cfg.allow_place
+            && current_can_bridge
+            && !world.is_avoided(t)
             && world.space_free_cell(t)
             && world.space_free_cell([t[0], y + 1, t[2]])
             && world.hazard_free(t)
@@ -342,12 +460,20 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
         if world.can_stand(up)
             && world.hazard_free(up)
             && world.space_free_cell([x, y + 2, z])
+            && !world.is_avoided(up)
         {
             out.push((up, JUMP_ONE_BLOCK_COST));
         }
 
+        // Water/lava swim or ladder climb upward (physics-assisted movement).
+        let up_col = [x, y + 1, z];
+        if (here_water || here_ladder) && world.space_free_cell(up_col) && !world.is_lava(up_col) {
+            let cost = if here_ladder { 9.0 } else { 14.0 };
+            out.push((up_col, cost));
+        }
+
         // Break through and step up into the cleared cell (e.g. a wall two blocks tall).
-        if world.has_floor(up) && !world.is_lava(up) && !world.is_lava([up[0], y + 2, up[2]]) {
+        if cfg.allow_break && world.has_floor(up) && !world.is_lava(up) && !world.is_lava([up[0], y + 2, up[2]]) {
             let feet = world.cell_clear_cost(up);
             let head = world.cell_clear_cost([up[0], y + 2, up[2]]);
             if let (Some(a), Some(b)) = (feet, head) {
@@ -387,11 +513,15 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
             }
         }
 
-        // ---- parkour jump across a 1- or 2-block gap (sprint jump) ----
-        for dist in 2..=3i32 {
+        // ---- parkour jump across a gap (sprint jump, up to 4 blocks with momentum) ----
+        let max_parkour: i32 = if cfg.allow_parkour { 4 } else { 0 };
+        for dist in 2..=max_parkour {
             for dy in [0, -1] {
                 let land = [x + dx * dist, y + dy, z + dz * dist];
-                if !world.has_floor(land) || !world.can_stand(land) || !world.hazard_free(land) {
+                if !world.has_floor(land) || !world.can_stand(land) || !world.hazard_free(land) || world.is_avoided(land) {
+                    continue;
+                }
+                if dist >= 4 && !cfg.allow_sprint {
                     continue;
                 }
                 if dy == 0 && !world.space_free_cell([land[0], y + 2, land[2]]) {
@@ -413,14 +543,15 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
                 if !current_can_bridge {
                     continue;
                 }
-                out.push((land, PARKOUR_BASE + dist as f64 * 4.5));
+                let jump_cost = if dist >= 4 { 34.0 } else { PARKOUR_BASE + dist as f64 * 4.5 };
+                out.push((land, jump_cost));
             }
         }
     }
 
     // ---- pillar up (jump + place block under feet) ----
     let pillar = [x, y + 1, z];
-    if !world.is_lava(pillar)
+    if cfg.allow_place && !world.is_lava(pillar)
         && !world.is_lava([x, y + 2, z])
         && world.has_floor(pos)
         && world.can_place_at([x, y, z])
@@ -437,6 +568,7 @@ fn expand(world: &mut World<'_>, pos: Pos) -> Vec<(Pos, f64)> {
         let t = [x + dx, y, z + dz];
         if world.can_stand(t)
             && world.hazard_free(t)
+            && !world.is_avoided(t)
             && world.column_clear([x + dx, y, z])
             && world.column_clear([x, y, z + dz])
         {

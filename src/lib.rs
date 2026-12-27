@@ -7,14 +7,27 @@
 //! movement input / rotation hooks.
 
 use mod_api::{
-    ClientChatEvent, ClientHost, ClientTickPreEvent, EntityRef, Flow, HostBlockStates, Hooks,
-    LevelRef, MovementInputEvent, PlayerRef, Registrar, RegistrationContext, Text,
+    ClientChatEvent, ClientHost, ClientTickPreEvent, Config, ConfigKind, ConfigLoadingEvent,
+    ConfigReloadingEvent, EntityRef, Flow, HostBlockStates, HostSide, Hooks,
+    KeyConflictContext, KeyRegistration, LevelRef, MovementInputEvent, PlayerRef, Registrar,
+    RegistrationContext, RenderGuiPostEvent, RenderLevelStageEvent, RegisterConfigsEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, Text,
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+mod automation;
+mod inventory;
 mod path;
+mod physics;
+mod processes;
+mod render;
+mod settings;
+mod waypoints;
 mod world;
+
+use processes::{Proc, ProcessStack};
+use waypoints::WaypointKind;
 
 use path::{
     feet_pos, find_path, goal_from_direction, pos_from_feet, Goal, PathResult,
@@ -22,9 +35,9 @@ use path::{
 use world::{center, dist3, Pos, World};
 
 const CHAT_PREFIX: &str = "[Baritone]";
-const VERSION: &str = "1.13.1+horizon.2";
-const SEARCH_MAX_NODES: usize = 55_000;
-const SEARCH_DEADLINE_MS: u64 = 1_500;
+const VERSION: &str = "1.13.1+horizon.3";
+const KEY_MOD_ID: &str = "baritone";
+const SCREEN_ID: &str = "baritone";
 
 #[derive(Default)]
 pub struct Baritone {
@@ -32,15 +45,26 @@ pub struct Baritone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Idle,
     Custom,
     Mine,
     Follow,
 }
 
+impl Mode {
+    fn label(&self) -> &'static str {
+        match self {
+            Mode::Idle => "Idle",
+            Mode::Custom => "Custom",
+            Mode::Mine => "Mine",
+            Mode::Follow => "Follow",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-struct InputCmd {
+pub(crate) struct InputCmd {
     forward: f32,
     jump: bool,
     sneak: bool,
@@ -48,7 +72,7 @@ struct InputCmd {
 }
 
 impl InputCmd {
-    fn hold() -> Self {
+    pub(crate) fn hold() -> Self {
         Self {
             forward: 0.0,
             jump: false,
@@ -57,7 +81,7 @@ impl InputCmd {
         }
     }
 
-    fn walk(jump: bool) -> Self {
+    pub(crate) fn walk(jump: bool) -> Self {
         Self {
             forward: 1.0,
             jump,
@@ -104,6 +128,34 @@ struct State {
     place_attempts: u8,
     edge_ticks: u32,
     pillar_used: bool,
+
+    // --- Baritone parity additions ---
+    procs: ProcessStack,
+    chunk_cache: world::ChunkCache,
+    dimension: String,
+    settings_page: usize,
+    player_pos: Option<[f64; 3]>,
+    trail: Vec<[f64; 3]>,
+    trail_last: Option<[f64; 3]>,
+    distance_travelled: f64,
+    speed_bps: f64,
+    speed_window: u64,
+    speed_samples: [f64; 2],
+    speed_last_time: Option<(u64, [f64; 3])>,
+    // Selection corners for #sel / #build
+    sel_a: Option<Pos>,
+    sel_b: Option<Pos>,
+    // Auto-collected / protect chests
+    protect_chests: Vec<Pos>,
+    protect_radius: i32,
+    // Fall / physics tracking
+    fall_start_y: Option<f64>,
+    mlg_cooldown: u32,
+    last_water_bucket_use: bool,
+    // Elytra / build state helpers (persist across ticks)
+    elytra_jump_ticks: u32,
+    build_wait: u32,
+    last_debug: String,
 }
 
 impl Default for State {
@@ -139,13 +191,79 @@ impl Default for State {
             place_attempts: 0,
             edge_ticks: 0,
             pillar_used: false,
+            procs: ProcessStack::default(),
+            chunk_cache: world::ChunkCache::default(),
+            dimension: "minecraft:overworld".to_string(),
+            settings_page: 0,
+            player_pos: None,
+            trail: Vec::new(),
+            trail_last: None,
+            distance_travelled: 0.0,
+            speed_bps: 0.0,
+            speed_window: 0,
+            speed_samples: [0.0, 0.0],
+            speed_last_time: None,
+            sel_a: None,
+            sel_b: None,
+            protect_chests: Vec::new(),
+            protect_radius: 8,
+            fall_start_y: None,
+            mlg_cooldown: 0,
+            last_water_bucket_use: false,
+            elytra_jump_ticks: 0,
+            build_wait: 0,
+            last_debug: String::new(),
         }
+    }
+}
+
+impl State {
+    fn display_speed_bps(&self) -> f64 {
+        self.speed_bps
     }
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for Baritone {
-    fn register(&self, _registrar: &mut dyn Registrar, _cx: &RegistrationContext) {}
+    fn register(&self, registrar: &mut dyn Registrar, _cx: &RegistrationContext) {
+        for (id, key, label) in [
+            ("path", "key.keyboard.g", "Toggle path rendering"),
+            ("pause", "key.keyboard.p", "Pause / resume Baritone"),
+            ("stop", "key.keyboard.k", "Cancel all Baritone processes"),
+            ("settings", "key.keyboard.o", "Open Baritone settings"),
+            ("monitor", "key.keyboard.m", "Toggle HUD monitor"),
+            ("waypoint", "key.keyboard.b", "Create waypoint here"),
+            ("home", "key.keyboard.h", "Set home here"),
+            ("inventory", "key.keyboard.n", "Dump inventory into open container"),
+        ] {
+            registrar.register_key_mapping(
+                KeyRegistration::new(id, key)
+                    .label(label)
+                    .category("key.categories.movement")
+                    .context(KeyConflictContext::InGame),
+            );
+        }
+    }
+
+    fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {
+        event.configs.push(Config::new(
+            settings::CONFIG_MOD_ID,
+            ConfigKind::Common,
+            settings::DEFAULT_TEXT,
+        ));
+    }
+
+    fn config_loading(&self, _host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        if event.config.mod_id == settings::CONFIG_MOD_ID {
+            settings::apply_text(&event.config.text);
+        }
+    }
+
+    fn config_reloading(&self, host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
+        let config = event.config.clone();
+        let mut loading = ConfigLoadingEvent { config: &config };
+        self.config_loading(host, &mut loading);
+    }
 
     /// Baritone's chat control (`prefixControl` + the common `chatControl` forms).
     fn client_chat(&self, host: &mut dyn ClientHost, event: &mut ClientChatEvent<'_>) -> Flow {
@@ -175,6 +293,63 @@ impl Hooks for Baritone {
         if st.force_jump_ticks > 0 {
             st.force_jump_ticks -= 1;
         }
+        if st.mlg_cooldown > 0 {
+            st.mlg_cooldown -= 1;
+        }
+
+        // Registered hotkeys (Baritone's keybindings).
+        if host.consume_click(KEY_MOD_ID, "stop") {
+            cancel_all(host, &mut st);
+            say(host, "Cancelled.");
+        }
+        if host.consume_click(KEY_MOD_ID, "pause") {
+            st.paused = !st.paused;
+            say(host, if st.paused { "Paused." } else { "Resumed." });
+        }
+        if host.consume_click(KEY_MOD_ID, "path") {
+            let cur = settings::get().render_path;
+            settings::update(|s| s.render_path = !cur);
+            say(host, format!("render_path: {}", !cur));
+        }
+        if host.consume_click(KEY_MOD_ID, "monitor") {
+            let cur = settings::get().hud_monitor;
+            settings::update(|s| s.hud_monitor = !cur);
+            say(host, format!("hud_monitor: {}", !cur));
+        }
+        if host.consume_click(KEY_MOD_ID, "settings") {
+            let _ = host.mod_screen_open(SCREEN_ID);
+        }
+        if host.consume_click(KEY_MOD_ID, "inventory") {
+            if host.screen_menu().is_some() {
+                st.procs.push(Proc::Inventory { to_container: true, started: false });
+            } else {
+                say(host, "Open a container first to dump inventory into it.");
+            }
+        }
+        if host.consume_click(KEY_MOD_ID, "waypoint") {
+            if let Some(player) = host.local_player() {
+                if let Some(pos) = player.entity().position(host) {
+                    let name = format!("wp{}", waypoints::all(host).len() + 1);
+                    waypoints::upsert(waypoints::Waypoint {
+                        name: name.clone(),
+                        pos,
+                        kind: WaypointKind::User,
+                    });
+                    say(host, format!("Waypoint '{name}' created at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+                }
+            }
+        }
+        if host.consume_click(KEY_MOD_ID, "home") {
+            if let Some(player) = host.local_player() {
+                if let Some(pos) = player.entity().position(host) {
+                    waypoints::set_home(pos);
+                    say(host, format!("Home set at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+                }
+            }
+        }
+        if st.force_jump_ticks == 0 && host.is_down(KEY_MOD_ID, "path") {
+            // handled on click above
+        }
 
         let Some(level) = host.client_session().client_level() else {
             reset_for_no_world(host, &mut st);
@@ -190,11 +365,68 @@ impl Hooks for Baritone {
         };
         if player.entity().is_alive(host) == Some(false) || player.is_spectator(host) == Some(true)
         {
-            if st.mode != Mode::Idle {
+            if !st.procs.is_empty() || st.mode != Mode::Idle {
                 say(host, "Player is dead or spectator; stopping.");
                 cancel_all(host, &mut st);
             }
             return;
+        }
+
+        // Stats / trail / speed tracking.
+        st.player_pos = Some(pos);
+        if let Some((t, p)) = st.speed_last_time {
+            let dt = st.tick.saturating_sub(t).max(1) as f64;
+            let d = dist3(p, pos);
+            st.distance_travelled += d;
+            st.speed_samples[0] += d;
+            st.speed_samples[1] += dt;
+            st.speed_window += 1;
+            if st.speed_window >= 10 {
+                st.speed_bps = (st.speed_samples[0] / st.speed_samples[1]) * 20.0;
+                st.speed_samples = [0.0, 0.0];
+                st.speed_window = 0;
+            }
+        }
+        st.speed_last_time = Some((st.tick, pos));
+        let snap = [pos[0].floor(), pos[1].floor(), pos[2].floor()];
+        let last_block = st.trail_last.unwrap_or([-9999.0; 3]);
+        if snap != last_block {
+            st.trail_last = Some(snap);
+            st.trail.push(snap);
+            let max_len = settings::get().trail_len.max(4) as usize;
+            if st.trail.len() > max_len {
+                let drop = st.trail.len() - max_len;
+                st.trail.drain(0..drop);
+            }
+        }
+
+        // Auto junk dropping once every second.
+        if st.tick % 20 == 0 {
+            inventory::maybe_drop_junk(host);
+            st.chunk_cache.maybe_trim();
+        }
+
+        // Fall protection state: track fall height and try water-bucket MLG.
+        let env = physics::probe(host, level, pos);
+        if env.on_ground || env.in_water || env.on_ladder {
+            st.fall_start_y = None;
+        } else {
+            let start = st.fall_start_y.get_or_insert(pos[1]);
+            if pos[1] > *start {
+                *start = pos[1];
+            }
+            let drop = (*start - pos[1]) as i32;
+            if st.mlg_cooldown == 0 && drop > 3 {
+                if physics::try_water_mlg(host, level, pos, &env, drop) {
+                    st.mlg_cooldown = 8;
+                    st.last_water_bucket_use = true;
+                }
+            }
+        }
+        if st.last_water_bucket_use {
+            st.last_water_bucket_use = false;
+        } else {
+            physics::release_use(host);
         }
 
         if st.paused {
@@ -202,13 +434,45 @@ impl Hooks for Baritone {
             return;
         }
 
-        match st.mode {
-            Mode::Idle => {
-                st.input = None;
+        drive_process(host, &mut st, level, player, pos);
+    }
+
+    fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        let Ok(st) = self.state.try_lock() else { return };
+        render::draw_world(host, &st, event.draw);
+    }
+
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        let Ok(st) = self.state.try_lock() else { return };
+        render::draw_hud(host, &st, event.draw);
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if host.mod_screen() != Some(SCREEN_ID) {
+            return;
+        }
+        let page = self.state.lock().map(|s| s.settings_page).unwrap_or(0);
+        render::draw_settings_screen(host, event.draw, event.screen, page);
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(SCREEN_ID) || event.button != 0 {
+            return Flow::Continue;
+        }
+        // A minimal DrawContext is not available in the mouse hook; compute the layout from
+        // the same constants the renderer uses (`render::click_settings_screen`).
+        let mut page = self.state.lock().map(|s| s.settings_page).unwrap_or(0);
+        if render::click_settings_screen_rect(event.screen, &mut page) {
+            if let Ok(mut st) = self.state.lock() {
+                st.settings_page = page;
             }
-            Mode::Custom => tick_custom(host, &mut st, level, player, pos),
-            Mode::Mine => tick_mine(host, &mut st, level, player, pos),
-            Mode::Follow => tick_follow(host, &mut st, level, player, pos),
+            Flow::Cancel
+        } else {
+            Flow::Continue
         }
     }
 
@@ -237,7 +501,7 @@ impl Hooks for Baritone {
 // Messaging / player helpers
 // ---------------------------------------------------------------------------
 
-fn say(host: &mut dyn ClientHost, msg: impl AsRef<str>) {
+pub(crate) fn say(host: &mut dyn ClientHost, msg: impl AsRef<str>) {
     for line in msg.as_ref().split('\n') {
         let _ = host.chat_line(Text::literal(format!("{CHAT_PREFIX} {line}")));
     }
@@ -280,17 +544,22 @@ fn reset_for_no_world(host: &mut dyn ClientHost, st: &mut State) {
     }
     clear_exec_fields(st);
     st.input = None;
-    if st.mode != Mode::Idle {
+    st.speed_last_time = None;
+    if st.mode != Mode::Idle || !st.procs.is_empty() {
         st.mode = Mode::Idle;
         st.path.clear();
         st.path_idx = 0;
         st.mine_target = None;
+        st.procs.clear();
     }
 }
 
 fn cancel_all(host: &mut dyn ClientHost, st: &mut State) {
     release_attack(host, st);
+    let _ = host.set_mapping_down("key.use", false);
+    let _ = host.set_mapping_down("key.jump", false);
     clear_exec_fields(st);
+    st.procs.clear();
     st.mode = Mode::Idle;
     st.paused = false;
     st.goal = None;
@@ -304,16 +573,18 @@ fn cancel_all(host: &mut dyn ClientHost, st: &mut State) {
     st.stuck_ticks = 0;
     st.repaths = 0;
     st.force_jump_ticks = 0;
+    st.mining_ticks = 0;
+    st.trail_last = None;
 }
 
-fn local_feet(host: &dyn ClientHost) -> Option<(LevelRef, PlayerRef, [f64; 3], Pos)> {
+pub(crate) fn local_feet(host: &dyn ClientHost) -> Option<(LevelRef, PlayerRef, [f64; 3], Pos)> {
     let level = host.client_session().client_level()?;
     let player = host.local_player()?;
     let pos = player.entity().position(host)?;
     Some((level, player, pos, pos_from_feet(pos)))
 }
 
-fn look_at(host: &mut dyn ClientHost, eye: [f64; 3], target: [f64; 3]) {
+pub(crate) fn look_at(host: &mut dyn ClientHost, eye: [f64; 3], target: [f64; 3]) {
     let dx = target[0] - eye[0];
     let dy = target[1] - eye[1];
     let dz = target[2] - eye[2];
@@ -326,7 +597,7 @@ fn look_at(host: &mut dyn ClientHost, eye: [f64; 3], target: [f64; 3]) {
     let _ = host.set_local_rotation(yaw as f32, pitch.clamp(-90.0, 90.0) as f32);
 }
 
-fn eye_of(host: &dyn ClientHost, player: PlayerRef, feet: [f64; 3]) -> [f64; 3] {
+pub(crate) fn eye_of(host: &dyn ClientHost, player: PlayerRef, feet: [f64; 3]) -> [f64; 3] {
     player
         .entity()
         .eye_position(host)
@@ -371,18 +642,22 @@ fn plan_path(host: &mut dyn ClientHost, st: &mut State, goal: &Goal, announce_fa
         }
         return false;
     };
-    let can_place = find_place_slot(host).is_some();
+    let cfg = settings::get();
+    let can_place = find_place_slot(host).is_some() && cfg.allow_place;
+    let mut cache = std::mem::take(&mut st.chunk_cache);
     let result: Option<PathResult> = {
-        let mut world = World::new(host, level);
+        let mut world = World::new_with_cache(host, level, Some(&mut cache));
         world.allow_place = can_place;
+        world.avoid = cfg.avoid_blocks.iter().cloned().collect();
         find_path(
             &mut world,
             feet,
             goal,
-            SEARCH_MAX_NODES,
-            SEARCH_DEADLINE_MS,
+            cfg.path_max_nodes.clamp(1_000, 400_000),
+            cfg.path_timeout_ms.clamp(100, 10_000),
         )
     };
+    st.chunk_cache = cache;
     match result {
         Some(res) if !res.nodes.is_empty() => {
             reset_exec(host, st);
@@ -414,7 +689,15 @@ fn plan_path(host: &mut dyn ClientHost, st: &mut State, goal: &Goal, announce_fa
     }
 }
 
-fn start_custom_goal(host: &mut dyn ClientHost, st: &mut State, goal: Goal) {
+pub(crate) fn goal_label(goal: &Goal) -> &'static str {
+    match goal {
+        Goal::GetToBlock { .. } => "getToBlock",
+        Goal::Inverted(_) => "inverted",
+        _ => "goto",
+    }
+}
+
+pub(crate) fn start_custom_goal(host: &mut dyn ClientHost, st: &mut State, goal: Goal) {
     release_attack(host, st);
     clear_exec_fields(st);
     st.mode = Mode::Custom;
@@ -426,8 +709,173 @@ fn start_custom_goal(host: &mut dyn ClientHost, st: &mut State, goal: Goal) {
     st.follow_target_pos = None;
     st.stuck_ticks = 0;
     st.repaths = 0;
+    let label = goal_label(&goal);
+    let prev = st.procs.push(Proc::Goto { goal: goal.clone(), label });
+    if let Some(k) = prev {
+        if k != label {
+            say(host, format!("Preempting {} with {}", k, label));
+        }
+    }
     if !plan_path(host, st, &goal, true) {
+        // Remove the just-pushed failed process.
+        st.procs.remove_kind(label);
+        // Restore the previous top process (it will be re-activated next tick).
         st.mode = Mode::Idle;
+        st.goal = None;
+    }
+}
+
+/// Shared movement helper for automation processes: plan/keep a custom goal and drive one tick.
+/// Returns true when the player arrived at the goal (the path driver reached it).
+pub(crate) fn walk_to_goal(
+    host: &mut dyn ClientHost,
+    st: &mut State,
+    level: LevelRef,
+    player: PlayerRef,
+    pos: [f64; 3],
+    goal: Goal,
+) -> bool {
+    let need_new = st.mode != Mode::Custom || st.goal.as_ref() != Some(&goal);
+    if need_new {
+        release_attack(host, st);
+        clear_exec_fields(st);
+        st.mode = Mode::Custom;
+        st.goal = Some(goal.clone());
+        st.path.clear();
+        st.path_idx = 0;
+        st.stuck_ticks = 0;
+        st.repaths = 0;
+        if !plan_path(host, st, &goal, false) {
+            st.mode = Mode::Idle;
+            return false;
+        }
+    }
+    let before_empty = st.path.is_empty();
+    tick_custom(host, st, level, player, pos);
+    st.mode == Mode::Idle && (!before_empty || st.goal.as_ref() == Some(&goal))
+}
+
+/// Activate the current process on the stack and tick it once.
+fn drive_process(
+    host: &mut dyn ClientHost,
+    st: &mut State,
+    level: LevelRef,
+    player: PlayerRef,
+    pos: [f64; 3],
+) {
+    // Loop so that a completing process pops and the next (resumed) process can start
+    // immediately in the same tick.
+    for _ in 0..8 {
+        let Some(proc) = st.procs.current().cloned() else {
+            st.mode = Mode::Idle;
+            st.input = None;
+            return;
+        };
+        match proc {
+            Proc::Goto { goal, label } => {
+                let need_activate = st.mode != Mode::Custom || st.goal.as_ref() != Some(&goal);
+                if need_activate {
+                    release_attack(host, st);
+                    clear_exec_fields(st);
+                    st.mode = Mode::Custom;
+                    st.goal = Some(goal.clone());
+                    st.path.clear();
+                    st.path_idx = 0;
+                    st.mine_target = None;
+                    st.follow_name.clear();
+                    st.follow_target_pos = None;
+                    st.stuck_ticks = 0;
+                    st.repaths = 0;
+                    if !plan_path(host, st, &goal, true) {
+                        st.procs.pop_top();
+                        st.mode = Mode::Idle;
+                        continue;
+                    }
+                    if label == "goto" {
+                        say(host, "Now pathing");
+                    }
+                }
+                tick_custom(host, st, level, player, pos);
+                if st.mode == Mode::Idle {
+                    st.procs.pop_top();
+                    if !st.procs.is_empty() {
+                        say(host, format!("Resuming {}", st.procs.current().map(|p| p.kind()).unwrap_or("")));
+                    }
+                }
+                return;
+            }
+            Proc::Mine { targets, quota, done, .. } => {
+                let need_activate = st.mode != Mode::Mine
+                    || st.mine_targets != targets
+                    || st.mine_quota != quota
+                    || st.mine_done != done;
+                if need_activate {
+                    release_attack(host, st);
+                    clear_exec_fields(st);
+                    st.mode = Mode::Mine;
+                    st.goal = None;
+                    st.path.clear();
+                    st.path_idx = 0;
+                    st.input = None;
+                    st.mine_targets = targets;
+                    st.mine_quota = quota;
+                    st.mine_done = done;
+                    st.mine_target = None;
+                    st.mine_blacklist.clear();
+                    st.mining_ticks = 0;
+                }
+                tick_mine(host, st, level, player, pos);
+                if st.mode == Mode::Idle {
+                    st.procs.pop_top();
+                    if !st.procs.is_empty() {
+                        say(host, format!("Resuming {}", st.procs.current().map(|p| p.kind()).unwrap_or("")));
+                    }
+                }
+                return;
+            }
+            Proc::Follow { name } => {
+                let need_activate = st.mode != Mode::Follow || st.follow_name != name;
+                if need_activate {
+                    release_attack(host, st);
+                    clear_exec_fields(st);
+                    st.mode = Mode::Follow;
+                    st.goal = None;
+                    st.path.clear();
+                    st.path_idx = 0;
+                    st.input = None;
+                    st.mine_target = None;
+                    st.follow_name = name;
+                    st.follow_target_pos = None;
+                    st.follow_last_check = 0;
+                    st.follow_no_path_ticks = 0;
+                }
+                tick_follow(host, st, level, player, pos);
+                if st.mode == Mode::Idle {
+                    st.procs.pop_top();
+                }
+                return;
+            }
+            other => {
+                let (updated, done) = automation::tick(host, st, level, player, pos, other);
+                if done {
+                    st.procs.pop_top();
+                    st.mode = Mode::Idle;
+                    st.goal = None;
+                    st.path.clear();
+                    st.path_idx = 0;
+                    st.input = None;
+                    let _ = host.set_mapping_down("key.attack", false);
+                    let _ = host.set_mapping_down("key.use", false);
+                    let _ = host.set_mapping_down("key.jump", false);
+                    if !st.procs.is_empty() {
+                        say(host, format!("Resuming {}", st.procs.current().map(|p| p.kind()).unwrap_or("")));
+                    }
+                } else if let Some(top) = st.procs.entries.last_mut() {
+                    top.proc = updated;
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -444,7 +892,7 @@ enum DriveResult {
 /// Pick a hotbar slot holding a full-cube placeable block (cobblestone, dirt, planks, ...).
 /// Torches, flowers, slabs and other non-solid placeables are skipped because they cannot
 /// act as bridge/pillar support.
-fn find_place_slot(host: &dyn ClientHost) -> Option<u8> {
+pub(crate) fn find_place_slot(host: &dyn ClientHost) -> Option<u8> {
     let inv = host.local_inventory()?;
     let states = host.block_states();
     for i in 0..9usize {
@@ -473,7 +921,7 @@ fn find_place_slot(host: &dyn ClientHost) -> Option<u8> {
     None
 }
 
-fn select_place_slot(host: &mut dyn ClientHost, slot: u8) {
+pub(crate) fn select_place_slot(host: &mut dyn ClientHost, slot: u8) {
     if host.local_selected_slot() != Some(slot) {
         let _ = host.select_hotbar_slot(slot);
     }
@@ -587,7 +1035,7 @@ fn drive_pillar(
     DriveResult::Moving
 }
 
-fn drive_parkour(
+pub(crate) fn drive_parkour(
     host: &mut dyn ClientHost,
     st: &mut State,
     player: PlayerRef,
@@ -631,7 +1079,7 @@ fn drive_parkour(
     DriveResult::Moving
 }
 
-fn drive_path(
+pub(crate) fn drive_path(
     host: &mut dyn ClientHost,
     st: &mut State,
     level: LevelRef,
@@ -859,7 +1307,7 @@ fn drive_path(
     DriveResult::Moving
 }
 
-fn tick_custom(
+pub(crate) fn tick_custom(
     host: &mut dyn ClientHost,
     st: &mut State,
     level: LevelRef,
@@ -916,20 +1364,21 @@ fn find_next_mine_target(host: &mut dyn ClientHost, st: &mut State) -> bool {
             let Some((level, ..)) = local_feet(host) else {
                 return false;
             };
-            let can_place = find_place_slot(host).is_some();
-            let mut world = World::new(host, level);
-            world.allow_place = can_place;
-            let mut budget = 450_000usize;
-            world
-                .find_block(
-                    feet,
-                    &st.mine_targets,
-                    40,
-                    24,
-                    &st.mine_blacklist,
-                    &mut budget,
-                )
-                .map(|(p, _)| p)
+            let cfg = settings::get();
+            let can_place = find_place_slot(host).is_some() && cfg.allow_place;
+            let mut cache = std::mem::take(&mut st.chunk_cache);
+            let found = {
+                let mut world = World::new_with_cache(host, level, Some(&mut cache));
+                world.allow_place = can_place;
+                world.avoid = cfg.avoid_blocks.iter().cloned().collect();
+                let mut budget = 450_000usize;
+                let r = cfg.mine_radius.clamp(8, 128);
+                world
+                    .find_block(feet, &st.mine_targets, r, 24, &st.mine_blacklist, &mut budget)
+                    .map(|(p, _)| p)
+            };
+            st.chunk_cache = cache;
+            found
         };
         let Some(target) = candidate else {
             say(host, "No blocks found nearby.");
@@ -950,10 +1399,7 @@ fn find_next_mine_target(host: &mut dyn ClientHost, st: &mut State) -> bool {
 
 fn block_still_matches(host: &dyn ClientHost, level: LevelRef, target: Pos, names: &[String]) -> bool {
     let mut world = World::new(host, level);
-    match world.name_at(target) {
-        Some(name) => world::matches_target(&name, names),
-        None => false,
-    }
+    world.block_matches(target, names)
 }
 
 fn tick_mine(
@@ -1200,6 +1646,33 @@ fn starts_with_known_command(msg: &str) -> bool {
             | "come"
             | "surface"
             | "top"
+            | "build"
+            | "farm"
+            | "elytra"
+            | "explore"
+            | "spiral"
+            | "tunnel"
+            | "invert"
+            | "click"
+            | "sel"
+            | "waypoints"
+            | "waypoint"
+            | "home"
+            | "gauge"
+            | "proc"
+            | "monitor"
+            | "repack"
+            | "reset"
+            | "sprint"
+            | "free"
+            | "hold"
+            | "inventory"
+            | "getToBlock"
+            | "gettoblock"
+            | "blacklist"
+            | "avoid"
+            | "protection"
+            | "settings"
             | "help"
             | "version"
     )
@@ -1304,6 +1777,30 @@ fn run_command(host: &mut dyn ClientHost, st: &mut State, raw: &str) {
         "thisway" => cmd_thisway(host, st, args),
         "come" => cmd_come(host, st),
         "surface" | "top" => cmd_surface(host, st),
+        "getToBlock" | "gettoblock" => cmd_get_to_block(host, st, args),
+        "invert" => cmd_invert(host, st, args),
+        "build" => cmd_build(host, st, args),
+        "farm" => cmd_farm(host, st, args),
+        "elytra" => cmd_elytra(host, st, args),
+        "explore" => cmd_explore(host, st, args, false),
+        "spiral" => cmd_explore(host, st, args, true),
+        "tunnel" => cmd_tunnel(host, st, args),
+        "sel" => cmd_sel(host, st, args),
+        "click" => cmd_click(host, st, args),
+        "waypoints" | "waypoint" => cmd_waypoints(host, st, args),
+        "home" => cmd_home(host, st, args),
+        "gauge" => cmd_gauge(host, st),
+        "proc" => cmd_proc(host, st, args),
+        "monitor" => cmd_monitor(host, st, args),
+        "repack" => automation::repack(host, st),
+        "reset" => cmd_reset(host, st),
+        "sprint" => cmd_sprint(host, st, args),
+        "free" => say(host, "free: no forbidden-placement restrictions active."),
+        "hold" => cmd_hold(host, st, args),
+        "inventory" => cmd_inventory(host, st, args),
+        "blacklist" | "avoid" => cmd_blacklist(host, st, args),
+        "protection" => cmd_protection(host, st, args),
+        "settings" => cmd_settings(host, st, args),
         "version" => say(host, format!("Baritone {VERSION}")),
         "help" | "?" => print_help(host),
         other => say(host, format!("Unknown command: {other}")),
@@ -1372,9 +1869,11 @@ fn goto_block(host: &mut dyn ClientHost, st: &mut State, block: &str) {
         st.path_idx = 0;
         st.mine_target = None;
         st.follow_name.clear();
+        st.procs.push(Proc::Goto { goal: goal.clone(), label: "goto" });
         if plan_path(host, st, &goal, false) {
             return;
         }
+        st.procs.remove_kind("goto");
         blacklist.insert(target);
     }
     st.mode = Mode::Idle;
@@ -1394,9 +1893,12 @@ fn cmd_path(host: &mut dyn ClientHost, st: &mut State) {
     st.follow_name.clear();
     st.path.clear();
     st.path_idx = 0;
+    let label = goal_label(&goal);
+    st.procs.push(Proc::Goto { goal: goal.clone(), label });
     if plan_path(host, st, &goal, true) {
         say(host, "Now pathing");
     } else {
+        st.procs.remove_kind(label);
         st.mode = Mode::Idle;
     }
 }
@@ -1514,6 +2016,12 @@ fn cmd_mine(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
 
     release_attack(host, st);
     clear_exec_fields(st);
+    let prev = st.procs.push(Proc::Mine { targets: targets.clone(), blacklist: Vec::new(), quota, done: 0 });
+    if let Some(k) = prev {
+        if k != "mine" {
+            say(host, format!("Preempting {k} with mine"));
+        }
+    }
     st.mode = Mode::Mine;
     st.goal = None;
     st.path.clear();
@@ -1534,6 +2042,7 @@ fn cmd_mine(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
         format!("Mining {}", st.mine_targets.join(", ")),
     );
     if !find_next_mine_target(host, st) {
+        st.procs.remove_kind("mine");
         st.mode = Mode::Idle;
         st.goal = None;
     }
@@ -1554,6 +2063,12 @@ fn cmd_follow(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
     }
     release_attack(host, st);
     clear_exec_fields(st);
+    let prev = st.procs.push(Proc::Follow { name: name.to_string() });
+    if let Some(k) = prev {
+        if k != "follow" {
+            say(host, format!("Preempting {k} with follow"));
+        }
+    }
     st.mode = Mode::Follow;
     st.goal = None;
     st.path.clear();
@@ -1581,10 +2096,494 @@ fn print_help(host: &mut dyn ClientHost) {
         "thisway <distance> - Travel in your current direction",
         "come - Head towards the camera position",
         "surface | top - Climb to the surface",
+        "getToBlock <block> - Go next to the nearest matching block",
+        "invert [goal...] - Invert the current goal",
+        "thisway <n> / explore / spiral - Explore outward in cardinal directions",
+        "build | build list [count] <block> - Build from #sel corners or a block list",
+        "farm [radius] - Harvest and replant crops around you",
+        "tunnel [len] [north|south|east|west|up|down] - Dig a tunnel",
+        "elytra <seconds> [dx dz] - Glide with elytra + fireworks",
+        "inventory [dump|take] - Shift-click items in the open container",
+        "repack - Drop configured junk stacks",
+        "sel [1|2|clear|<x> <y> <z>] - Set selection corners for build",
+        "click <x> <y> <z> [use|attack] - Aim and click at a block",
+        "waypoints [add|del|list|clear|goto] <name> - Manage waypoints",
+        "home [set|go] - Set home or go to it",
+        "gauge - Show pathing/speed statistics",
+        "proc [list|current|cancel [kind]] - Manage the process stack",
+        "monitor [on|off] - Toggle HUD monitor",
+        "sprint [on|off] - Toggle sprint usage",
+        "blacklist | avoid [add|del|list|clear] <block> - Avoid blocks while pathing",
+        "protection [radius|add|clear|list] - Protect chest areas",
+        "settings [key value | reset | list] - View or change settings",
+        "hold <item...> - Hold listed items (inventory hint)",
+        "reset - Restore default settings and stop",
         "version - Show version",
         "Prefix commands with # (or @ to force).",
     ];
     for line in lines {
         say(host, line);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Extended commands (Baritone parity)
+// ---------------------------------------------------------------------------
+
+fn cmd_get_to_block(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let Some(block) = args.first() else {
+        say(host, "usage: getToBlock <block>");
+        return;
+    };
+    let Some((_level, _player, _pos, feet)) = local_feet(host) else {
+        say(host, "No local player / client world.");
+        return;
+    };
+    let targets = vec![block.to_string()];
+    let can_place = find_place_slot(host).is_some();
+    let candidate = {
+        let Some((level, ..)) = local_feet(host) else { return };
+        let mut world = World::new(host, level);
+        world.allow_place = can_place;
+        world.avoid = settings::get().avoid_blocks.iter().cloned().collect();
+        let mut budget = 1_250_000usize;
+        world.find_block(feet, &targets, 64, 32, &HashSet::new(), &mut budget).map(|(p, _)| p)
+    };
+    let Some(target) = candidate else {
+        say(host, format!("No block found: {block}"));
+        return;
+    };
+    let goal = Goal::get_to_block(target);
+    say(host, format!("Going to: {}", goal.describe()));
+    start_custom_goal(host, st, goal);
+}
+
+fn cmd_invert(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let Some((_level, _player, _pos, feet)) = local_feet(host) else {
+        say(host, "No local player / client world.");
+        return;
+    };
+    let inner = if !args.is_empty() {
+        parse_relative_goal(args, feet)
+    } else if let Some(top) = st.procs.current() {
+        match top {
+            Proc::Goto { goal, .. } => Some(goal.clone()),
+            _ => st.goal.clone(),
+        }
+    } else {
+        st.goal.clone()
+    };
+    let Some(inner) = inner else {
+        say(host, "No goal to invert.");
+        return;
+    };
+    let goal = Goal::Inverted(Box::new(inner));
+    say(host, format!("Goal: {}", goal.describe()));
+    start_custom_goal(host, st, goal);
+}
+
+fn cmd_sel(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    if args.first().map(|s| s.eq_ignore_ascii_case("clear")).unwrap_or(false) {
+        st.sel_a = None;
+        st.sel_b = None;
+        say(host, "Selection cleared.");
+        return;
+    }
+    let feet = match local_feet(host) {
+        Some((.., f)) => f,
+        None => { say(host, "No local player / client world."); return; }
+    };
+    let pos = if args.len() >= 3 {
+        match (parse_coord(args[0], feet[0]), parse_coord(args[1], feet[1]), parse_coord(args[2], feet[2])) {
+            (Some(x), Some(y), Some(z)) => [x, y, z],
+            _ => { say(host, "Invalid coordinates."); return; }
+        }
+    } else {
+        feet
+    };
+    let which = args.first().copied();
+    if which == Some("2") || (which.is_none() && st.sel_a.is_some() && st.sel_b.is_none()) {
+        st.sel_b = Some(pos);
+        say(host, format!("Selection corner 2: {} {} {}", pos[0], pos[1], pos[2]));
+    } else {
+        st.sel_a = Some(pos);
+        st.sel_b = None;
+        say(host, format!("Selection corner 1: {} {} {}", pos[0], pos[1], pos[2]));
+    }
+}
+
+fn cmd_click(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let Some((_player, pos)) = local_feet(host).map(|(_, p, pos, _)| (p, pos)) else {
+        say(host, "No local player / client world.");
+        return;
+    };
+    if args.len() < 3 {
+        say(host, "usage: click <x> <y> <z> [use|attack]");
+        return;
+    }
+    let feet = pos_from_feet(pos);
+    let (Some(x), Some(y), Some(z)) = (parse_coord(args[0], feet[0]), parse_coord(args[1], feet[1]), parse_coord(args[2], feet[2])) else {
+        say(host, "Invalid coordinates.");
+        return;
+    };
+    let target = center([x, y, z]);
+    look_at(host, [pos[0], pos[1] + 1.62, pos[2]], target);
+    if args.get(3).map(|s| s.eq_ignore_ascii_case("attack")).unwrap_or(false) {
+        let _ = host.click_mapping("key.attack");
+        say(host, format!("Attacked block at {x} {y} {z}"));
+    } else {
+        let _ = host.click_mapping("key.use");
+        say(host, format!("Used block at {x} {y} {z}"));
+    }
+    st.input = Some(InputCmd::hold());
+}
+
+fn cmd_waypoints(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".to_string());
+    match sub.as_str() {
+        "add" | "create" => {
+            let Some(name) = args.get(1) else { say(host, "usage: waypoints add <name>"); return; };
+            let Some((_l, _p, pos, _f)) = local_feet(host) else { say(host, "No world."); return; };
+            waypoints::upsert(waypoints::Waypoint { name: name.to_string(), pos, kind: WaypointKind::User });
+            say(host, format!("Waypoint '{name}' saved at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+        }
+        "del" | "delete" | "remove" => {
+            let Some(name) = args.get(1) else { say(host, "usage: waypoints del <name>"); return; };
+            if waypoints::remove(name) { say(host, format!("Removed waypoint '{name}'")); }
+            else { say(host, format!("No waypoint named '{name}'")); }
+        }
+        "clear" => { waypoints::clear(); say(host, "Waypoints cleared."); }
+        "goto" | "go" => {
+            let Some(name) = args.get(1) else { say(host, "usage: waypoints goto <name>"); return; };
+            let Some(wp) = waypoints::find(host, name) else { say(host, format!("No waypoint named '{name}'")); return; };
+            let goal = Goal::xz(wp.pos[0].floor() as i32, wp.pos[2].floor() as i32);
+            say(host, format!("Going to waypoint '{name}': {}", goal.describe()));
+            start_custom_goal(host, st, goal);
+        }
+        _ => {
+            let all = waypoints::all(host);
+            if all.is_empty() { say(host, "No waypoints."); }
+            for wp in all {
+                say(host, format!("{}: {:.1} {:.1} {:.1} ({:?})", wp.name, wp.pos[0], wp.pos[1], wp.pos[2], wp.kind));
+            }
+        }
+    }
+}
+
+fn cmd_home(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let sub = args.first().map(|s| s.to_ascii_lowercase());
+    match sub.as_deref() {
+        None | Some("set") => {
+            let Some((_l, _p, pos, _f)) = local_feet(host) else { say(host, "No world."); return; };
+            waypoints::set_home(pos);
+            say(host, format!("Home set at {:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+        }
+        Some("go") | Some("goto") => {
+            match waypoints::home(host) {
+                Some(wp) => {
+                    let goal = Goal::xz(wp.pos[0].floor() as i32, wp.pos[2].floor() as i32);
+                    say(host, format!("Going home: {}", goal.describe()));
+                    start_custom_goal(host, st, goal);
+                }
+                None => say(host, "No home set."),
+            }
+        }
+        Some("list") => {
+            match waypoints::home(host) {
+                Some(wp) => say(host, format!("home: {:.1} {:.1} {:.1}", wp.pos[0], wp.pos[1], wp.pos[2])),
+                None => say(host, "No home set."),
+            }
+        }
+        other => say(host, format!("Unknown home subcommand: {}", other.unwrap_or(""))),
+    }
+}
+
+fn cmd_gauge(host: &mut dyn ClientHost, st: &mut State) {
+    let pos = st.player_pos.unwrap_or([0.0; 3]);
+    say(host, format!("Gauge: ticks={} speed={:.2} m/s dist={:.1} m pos={:.1} {:.1} {:.1}",
+        st.tick, st.speed_bps, st.distance_travelled, pos[0], pos[1], pos[2]));
+    if !st.path.is_empty() {
+        let rem = st.path.len().saturating_sub(st.path_idx);
+        say(host, format!("Gauge: path nodes={} remaining={}", st.path.len(), rem));
+    }
+    say(host, format!("Gauge: trail={} repaths={} stuck_ticks={}", st.trail.len(), st.repaths, st.stuck_ticks));
+}
+
+fn cmd_proc(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".to_string());
+    match sub.as_str() {
+        "list" | "current" => {
+            for line in st.procs.list_lines() { say(host, line); }
+        }
+        "cancel" => {
+            if let Some(kind) = args.get(1) {
+                if st.procs.remove_kind(kind) {
+                    say(host, format!("Cancelled process '{kind}'"));
+                    st.mode = Mode::Idle;
+                } else {
+                    say(host, format!("No process of kind '{kind}'"));
+                }
+            } else if let Some(p) = st.procs.pop_top() {
+                say(host, format!("Cancelled top process '{}'", p.kind()));
+                st.mode = Mode::Idle;
+            } else {
+                say(host, "No active process.");
+            }
+        }
+        other => say(host, format!("usage: proc [list|cancel [kind]] ({other})")),
+    }
+}
+
+fn cmd_monitor(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let cur = settings::get().hud_monitor;
+    let new = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("on") | Some("true") | Some("1") => true,
+        Some("off") | Some("false") | Some("0") => false,
+        _ => !cur,
+    };
+    settings::update(|s| s.hud_monitor = new);
+    let _ = st;
+    say(host, format!("monitor: {}", if new { "on" } else { "off" }));
+}
+
+fn cmd_reset(host: &mut dyn ClientHost, st: &mut State) {
+    settings::apply_text(settings::DEFAULT_TEXT);
+    cancel_all(host, st);
+    say(host, "Settings reset to defaults; all processes cancelled.");
+}
+
+fn cmd_sprint(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let cur = settings::get().allow_sprint;
+    let new = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("on") | Some("true") | Some("1") => true,
+        Some("off") | Some("false") | Some("0") => false,
+        _ => !cur,
+    };
+    settings::update(|s| s.allow_sprint = new);
+    let _ = st;
+    say(host, format!("sprint: {}", if new { "on" } else { "off" }));
+}
+
+fn cmd_hold(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    if args.is_empty() {
+        say(host, "usage: hold <item...>");
+        return;
+    }
+    let found: Vec<String> = args.iter().filter_map(|a| {
+        crate::inventory::find_hotbar_matching(host, &[a.to_string()]).map(|s| format!("{}@{}", a, s))
+    }).collect();
+    st.last_debug = found.join(",");
+    if found.is_empty() { say(host, "None of those items are in the hotbar."); }
+    else { say(host, format!("Hold: {}", found.join(", "))); }
+}
+
+fn cmd_inventory(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let to_container = !args.first().map(|s| s.eq_ignore_ascii_case("take") || s.eq_ignore_ascii_case("pull")).unwrap_or(false);
+    if host.screen_menu().is_none() {
+        say(host, "No open container. Open a chest/furnace first, or use #repack.");
+        return;
+    }
+    st.procs.push(Proc::Inventory { to_container, started: false });
+    say(host, if to_container { "Moving inventory into container..." } else { "Taking from container..." });
+}
+
+fn cmd_blacklist(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let _ = st;
+    let sub = args.first().map(|s| s.to_ascii_lowercase());
+    match sub.as_deref() {
+        Some("list") | None => {
+            let cur = settings::get().avoid_blocks;
+            say(host, format!("Avoid blocks: {}", if cur.is_empty() { "(none)".to_string() } else { cur.join(", ") }));
+        }
+        Some("clear") => { settings::update(|s| s.avoid_blocks.clear()); say(host, "Avoid list cleared."); }
+        Some("add") | Some("del") | Some("remove") => {
+            let Some(block) = args.get(1) else { say(host, "usage: blacklist add|del <block>"); return; };
+            let op = sub.unwrap();
+            settings::update(|s| {
+                if op == "add" {
+                    if !s.avoid_blocks.iter().any(|b| b.eq_ignore_ascii_case(block)) {
+                        s.avoid_blocks.push(block.to_string());
+                    }
+                } else {
+                    s.avoid_blocks.retain(|b| !b.eq_ignore_ascii_case(block));
+                }
+            });
+            say(host, format!("Avoid list updated: {block}"));
+        }
+        Some(block) => {
+            settings::update(|s| {
+                if !s.avoid_blocks.iter().any(|b| b.eq_ignore_ascii_case(block)) {
+                    s.avoid_blocks.push(block.to_string());
+                }
+            });
+            say(host, format!("Added {block} to avoid list."));
+        }
+    }
+}
+
+fn cmd_protection(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("list") => {
+            say(host, format!("Protection radius: {}, protected chests: {}", st.protect_radius, st.protect_chests.len()));
+            for p in st.protect_chests.iter().take(20) {
+                say(host, format!("  chest {} {} {}", p[0], p[1], p[2]));
+            }
+        }
+        Some("clear") => { st.protect_chests.clear(); say(host, "Protected chests cleared."); }
+        Some("add") => {
+            if let Some((.., feet)) = local_feet(host) {
+                st.protect_chests.push(feet);
+                let r = st.protect_radius;
+                say(host, format!("Protected area added at {} {} {} (radius {r}).", feet[0], feet[1], feet[2]));
+            }
+        }
+        Some(s) => {
+            if let Ok(r) = s.parse::<i32>() {
+                st.protect_radius = r.clamp(0, 64);
+                say(host, format!("Protection radius set to {}.", st.protect_radius));
+            } else {
+                say(host, "usage: protection [radius|add|clear|list]");
+            }
+        }
+    }
+}
+
+fn cmd_settings(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    if args.is_empty() || args[0].eq_ignore_ascii_case("list") {
+        for line in settings::describe(&settings::get()) {
+            say(host, line);
+        }
+        say(host, "Open the interactive screen with #settings gui or the settings key.");
+        return;
+    }
+    if args[0].eq_ignore_ascii_case("gui") || args[0].eq_ignore_ascii_case("screen") {
+        st.settings_page = 0;
+        let _ = host.mod_screen_open(SCREEN_ID);
+        return;
+    }
+    if args[0].eq_ignore_ascii_case("reset") {
+        settings::apply_text(settings::DEFAULT_TEXT);
+        say(host, "Settings reset to defaults.");
+        return;
+    }
+    let key = args[0].to_ascii_lowercase();
+    if args.len() >= 2 {
+        let value = args[1..].join(" ");
+        if settings::set_key(&key, &value) {
+            say(host, format!("{key} = {value}"));
+        } else {
+            say(host, format!("Unknown setting or invalid value: {key}"));
+        }
+    } else if settings::toggle_key(&key) {
+        say(host, format!("{key} toggled"));
+    } else {
+        for line in settings::describe(&settings::get()) {
+            if line.to_ascii_lowercase().starts_with(&key) {
+                say(host, line);
+            }
+        }
+    }
+}
+
+fn cmd_elytra(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let secs: f32 = args.first().and_then(|s| s.parse::<f32>().ok()).unwrap_or(10.0).clamp(1.0, 300.0);
+    let (dx, dz) = if args.len() >= 3 {
+        (args[1].parse::<f64>().unwrap_or(1.0), args[2].parse::<f64>().unwrap_or(0.0))
+    } else {
+        let yaw = host.local_rotation().map(|r| r[0]).unwrap_or(0.0) as f64;
+        let rad = yaw.to_radians();
+        ((rad + 90.0f64.to_radians()).sin(), -(rad + 90.0f64.to_radians()).cos())
+    };
+    let _ = dx; let _ = dz;
+    st.procs.push(Proc::Elytra { dx, dz, remaining: (secs * 20.0) as u32, use_ticks: 0 });
+    say(host, format!("Elytra: flying for {secs:.0}s (needs elytra equipped + firework rockets in hotbar)."));
+}
+
+fn cmd_farm(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let Some((.., feet)) = local_feet(host) else { say(host, "No local player / client world."); return; };
+    let radius = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+    st.procs.push(Proc::Farm { center: feet, radius, cursor: 0, tick_wait: 0 });
+    say(host, format!("Farming within {} blocks of {} {} {}.", if radius > 0 { radius } else { settings::get().farm_radius }, feet[0], feet[1], feet[2]));
+}
+
+fn cmd_explore(host: &mut dyn ClientHost, st: &mut State, _args: &[&str], spiral: bool) {
+    let Some((.., feet)) = local_feet(host) else { say(host, "No local player / client world."); return; };
+    st.procs.push(Proc::Explore { origin: feet, cardinal: 0, legs: 0, wait_ticks: 0 });
+    say(host, format!("Exploring ({}) from {} {} {}.", if spiral { "spiral" } else { "cardinal" }, feet[0], feet[1], feet[2]));
+}
+
+fn cmd_tunnel(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    let len = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(64).clamp(1, 512);
+    let dir = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("down") => 0,
+        Some("up") => 1,
+        Some("north") | Some("-z") => 2,
+        Some("south") | Some("+z") => 3,
+        Some("west") | Some("-x") => 4,
+        Some("east") | Some("+x") => 5,
+        _ => {
+            let yaw = host.local_rotation().map(|r| r[0]).unwrap_or(0.0) as f64;
+            let rad = (yaw + 90.0).to_radians();
+            let dx = rad.cos();
+            let dz = rad.sin();
+            if dx.abs() > dz.abs() { if dx > 0.0 { 5 } else { 4 } } else if dz > 0.0 { 3 } else { 2 }
+        }
+    };
+    // Stop any movement so the player faces straight along the tunnel.
+    st.procs.push(Proc::Tunnel { dir, len, done: 0, wait: 0 });
+    say(host, format!("Tunneling {len} blocks (dir={dir})."));
+}
+
+fn cmd_build(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
+    if args.first().map(|s| s.eq_ignore_ascii_case("list")).unwrap_or(false) {
+        // #build list [count] <block>: place a vertical/horizontal line of blocks starting at feet.
+        let mut count = 16i32;
+        let mut idx = 1usize;
+        if let Some(n) = args.get(1).and_then(|s| s.parse::<i32>().ok()) {
+            count = n.clamp(1, 512);
+            idx = 2;
+        }
+        let _ = idx;
+        let Some((level, _player, _pos, feet)) = local_feet(host) else { say(host, "No world."); return; };
+        let mut positions = Vec::new();
+        for i in 1..=count {
+            let p = [feet[0] + 1, feet[1] + i, feet[2]];
+            let mut w = World::new(host, level);
+            if w.can_place_at(p) {
+                positions.push(p);
+            }
+        }
+        if positions.is_empty() { say(host, "Build list is empty."); return; }
+        st.procs.push(Proc::Build { positions, idx: 0, place_wait: 0 });
+        say(host, format!("Building {} block(s) (block list).", count));
+        return;
+    }
+    let (Some(a), Some(b)) = (st.sel_a, st.sel_b) else {
+        say(host, "No selection. Use #sel to set two corners, or #build list [count].");
+        return;
+    };
+    let (x0, x1) = (a[0].min(b[0]), a[0].max(b[0]));
+    let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+    let (z0, z1) = (a[2].min(b[2]), a[2].max(b[2]));
+    let Some((level, _player, _pos, feet)) = local_feet(host) else { say(host, "No world."); return; };
+    let mut positions = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if positions.len() >= 4096 { break; }
+                let p = [x, y, z];
+                let mut w = World::new(host, level);
+                if w.can_place_at(p) {
+                    positions.push(p);
+                }
+            }
+        }
+    }
+    positions.sort_by_key(|p| (p[1], (p[0] - feet[0]).abs() + (p[2] - feet[2]).abs()));
+    if positions.is_empty() {
+        say(host, "Nothing to place in the selection.");
+        return;
+    }
+    st.procs.push(Proc::Build { positions, idx: 0, place_wait: 0 });
+    say(host, "Building selection...");
 }
