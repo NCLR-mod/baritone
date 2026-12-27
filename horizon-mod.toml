@@ -1,0 +1,13 @@
+id = "baritone"
+name = "Baritone"
+version = "1.13.1+horizon.2"
+description = "Baritone pathfinding and automation port for Horizon: chat commands (#goto, #mine, #follow, #path, #stop, #pause/#resume, #goal, #thisway, #come, #surface), A* pathfinder with bridging, pillaring, parkour jumps and obstacle breaking."
+authors = ["cabaletta and contributors (original Baritone); Horizon port"]
+license = "LGPL-3.0-or-later"
+credits = "Port of cabaletta/baritone (https://github.com/cabaletta/baritone) to the Horizon mod API."
+homepage = "https://github.com/cabaletta/baritone"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+wasm_memory_mib = 128
+wasm_call_budget_ms = 5000
