@@ -1,7 +1,7 @@
 id = "baritone"
 name = "Baritone"
 version = "1.13.1+horizon.3"
-description = "Baritone pathfinding and automation port for Horizon: IBaritoneProcess-style preempting process stack, full chat command set (#goto/#mine/#follow/#build/#farm/#elytra/#explore/#spiral/#tunnel/#invert/#click/#sel/#waypoints/#home/#gauge/#proc/#monitor/#repack/#reset/#sprint/#free/#hold/#inventory/#getToBlock/#blacklist/#avoid/#protection/#settings), extended goals, ChunkCache, tool/inventory management, physics/fall protection, world path & trail rendering, HUD monitor, config + interactive settings screen + keybinds."
+description = "Baritone pathfinding and automation port for Horizon: IBaritoneProcess-style preempting process stack, full chat command set (#goto/#mine/#follow/#build/#farm [range] [waypoint]/#elytra/#explore/#spiral/#tunnel/#invert/#click/#sel/#waypoints/#home/#gauge/#proc/#monitor/#repack/#reset/#sprint/#free/#hold/#inventory/#getToBlock/#blacklist/#avoid/#protection/#settings), extended goals, ChunkCache, tool/inventory management, physics/fall protection, world path & trail rendering, HUD monitor, config + interactive settings screen + keybinds; FarmProcess parity (11 crop types with maturity/age rules, layered sugarcane/bamboo/cactus harvesting, farmland/soul-sand replanting, jungle-log cocoa planting, bone meal, dropped-item pickup, range/center region scan with farm_max_scan_size, replant_crops/replant_nether_wart/farm_wait_for_growth)."
 authors = ["cabaletta and contributors (original Baritone); Horizon port"]
 license = "LGPL-3.0-or-later"
 credits = "Port of cabaletta/baritone (https://github.com/cabaletta/baritone) to the Horizon mod API."

@@ -35,7 +35,7 @@ use path::{
 use world::{center, dist3, Pos, World};
 
 const CHAT_PREFIX: &str = "[Baritone]";
-const VERSION: &str = "1.13.1+horizon.3";
+const VERSION: &str = "1.13.1+horizon.4";
 const KEY_MOD_ID: &str = "baritone";
 const SCREEN_ID: &str = "baritone";
 
@@ -2100,7 +2100,7 @@ fn print_help(host: &mut dyn ClientHost) {
         "invert [goal...] - Invert the current goal",
         "thisway <n> / explore / spiral - Explore outward in cardinal directions",
         "build | build list [count] <block> - Build from #sel corners or a block list",
-        "farm [radius] - Harvest and replant crops around you",
+        "farm [range] [waypoint] - Harvest mature crops, replant, bone meal and pick drops",
         "tunnel [len] [north|south|east|west|up|down] - Dig a tunnel",
         "elytra <seconds> [dx dz] - Glide with elytra + fireworks",
         "inventory [dump|take] - Shift-click items in the open container",
@@ -2501,9 +2501,38 @@ fn cmd_elytra(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
 
 fn cmd_farm(host: &mut dyn ClientHost, st: &mut State, args: &[&str]) {
     let Some((.., feet)) = local_feet(host) else { say(host, "No local player / client world."); return; };
-    let radius = args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-    st.procs.push(Proc::Farm { center: feet, radius, cursor: 0, tick_wait: 0 });
-    say(host, format!("Farming within {} blocks of {} {} {}.", if radius > 0 { radius } else { settings::get().farm_radius }, feet[0], feet[1], feet[2]));
+    let default_radius = settings::get().farm_radius;
+    let mut range = default_radius;
+    let mut center = feet;
+    let mut idx = 0usize;
+    if let Some(first) = args.first() {
+        if let Ok(r) = first.parse::<i32>() {
+            if r < 0 {
+                say(host, "usage: farm [range] [waypoint] - range must be 0 or greater");
+                return;
+            }
+            range = r;
+            idx = 1;
+        }
+    }
+    if let Some(name) = args.get(idx) {
+        let Some(wp) = waypoints::find(host, name) else {
+            say(host, format!("No waypoint named '{name}'"));
+            return;
+        };
+        center = [wp.pos[0].floor() as i32, wp.pos[1].floor() as i32, wp.pos[2].floor() as i32];
+    }
+    st.procs.push(Proc::Farm {
+        center,
+        radius: range,
+        tick_wait: 0,
+        locations: Vec::new(),
+        scanned_tick: 0,
+        unreachable: Vec::new(),
+        stuck_ticks: 0,
+    });
+    let shown = if range > 0 { range } else { default_radius };
+    say(host, format!("Farming within {shown} blocks of {} {} {}.", center[0], center[1], center[2]));
 }
 
 fn cmd_explore(host: &mut dyn ClientHost, st: &mut State, _args: &[&str], spiral: bool) {

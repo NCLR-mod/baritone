@@ -96,6 +96,67 @@ pub fn find_hotbar_matching(host: &dyn ClientHost, targets: &[String]) -> Option
     None
 }
 
+fn item_id_matches(id: &str, targets: &[&str]) -> bool {
+    let id = id.to_ascii_lowercase();
+    let short = id.rsplit(':').next().unwrap_or(&id);
+    targets.iter().any(|t| {
+        let t = t.trim().to_ascii_lowercase();
+        let want = t.rsplit(':').next().unwrap_or(&t);
+        id == t || short == want
+    })
+}
+
+/// True when any of the 36 main inventory slots holds one of `ids` (full id or path).
+pub fn has_item(host: &dyn ClientHost, ids: &[&str]) -> bool {
+    let Some(inv) = host.local_inventory() else { return false };
+    inv.iter().any(|slot| match slot {
+        Some(stack) if stack.count() > 0 => item_id_matches(&stack.item().id(host), ids),
+        _ => false,
+    })
+}
+
+/// Find a hotbar slot (0..8) holding one of `ids`.
+pub fn find_hotbar_id(host: &dyn ClientHost, ids: &[&str]) -> Option<u8> {
+    let inv = host.local_inventory()?;
+    for (slot, stack) in inv.iter().take(9).enumerate() {
+        let Some(stack) = stack else { continue };
+        if stack.count() > 0 && item_id_matches(&stack.item().id(host), ids) {
+            return Some(slot as u8);
+        }
+    }
+    None
+}
+
+/// Make one of `ids` the selected hotbar item. If the item is only in the backpack,
+/// swap it into an empty (or currently selected) hotbar slot through the player's own
+/// inventory-swap action, then select that slot. Returns the hotbar slot index.
+pub fn ensure_hotbar_item(host: &mut dyn ClientHost, ids: &[&str]) -> Option<u8> {
+    if let Some(slot) = find_hotbar_id(host, ids) {
+        select_slot(host, slot);
+        return Some(slot);
+    }
+    let inv = host.local_inventory()?;
+    let backpack_slot = (9..36).find(|&i| match inv.get(i) {
+        Some(Some(stack)) => stack.count() > 0 && item_id_matches(&stack.item().id(host), ids),
+        _ => false,
+    })?;
+    let target: u8 = (0..9)
+        .find(|&i| match inv.get(i) {
+            None => true,
+            Some(None) => true,
+            Some(Some(stack)) => stack.count() == 0,
+        })
+        .map(|i| i as u8)
+        .or_else(|| host.local_selected_slot())
+        .unwrap_or(0);
+    if host.swap_inventory_slots(backpack_slot as u8, target) {
+        select_slot(host, target);
+        Some(target)
+    } else {
+        None
+    }
+}
+
 /// Find a hotbar slot whose item id ends with any of the given suffixes.
 pub fn find_hotbar_suffix(host: &dyn ClientHost, suffixes: &[&str]) -> Option<u8> {
     let inv = host.local_inventory()?;

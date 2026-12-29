@@ -29,6 +29,11 @@ pub struct Settings {
     pub elytra_firework_interval: u32,
     pub build_reach: i32,
     pub farm_radius: i32,
+    pub replant_crops: bool,
+    pub replant_nether_wart: bool,
+    pub farm_max_scan_size: i32,
+    pub farm_wait_for_growth: bool,
+    pub notification_on_farm_fail: bool,
     pub explore_min: i32,
     pub explore_max: i32,
     pub trash_items: Vec<String>,
@@ -64,6 +69,11 @@ impl Default for Settings {
             elytra_firework_interval: 30,
             build_reach: 64,
             farm_radius: 32,
+            replant_crops: true,
+            replant_nether_wart: false,
+            farm_max_scan_size: 256,
+            farm_wait_for_growth: false,
+            notification_on_farm_fail: true,
             explore_min: 128,
             explore_max: 512,
             trash_items: vec!["minecraft:cobblestone".into(), "minecraft:dirt".into()],
@@ -101,6 +111,11 @@ color_trail = "0xE0FFAA00"
 elytra_firework_interval = 30
 build_reach = 64
 farm_radius = 32
+replant_crops = true
+replant_nether_wart = false
+farm_max_scan_size = 256
+farm_wait_for_growth = false
+notification_on_farm_fail = true
 explore_min = 128
 explore_max = 512
 trash_items = ["minecraft:cobblestone", "minecraft:dirt"]
@@ -159,6 +174,11 @@ pub fn apply_text(text: &str) -> Settings {
             "elytra_firework_interval" => if let Ok(x) = v.parse() { s.elytra_firework_interval = x; },
             "build_reach" => if let Ok(x) = v.parse() { s.build_reach = x; },
             "farm_radius" => if let Ok(x) = v.parse() { s.farm_radius = x; },
+            "replant_crops" => s.replant_crops = v == "true",
+            "replant_nether_wart" => s.replant_nether_wart = v == "true",
+            "farm_max_scan_size" => if let Ok(x) = v.parse() { s.farm_max_scan_size = x; },
+            "farm_wait_for_growth" => s.farm_wait_for_growth = v == "true",
+            "notification_on_farm_fail" => s.notification_on_farm_fail = v == "true",
             "explore_min" => if let Ok(x) = v.parse() { s.explore_min = x; },
             "explore_max" => if let Ok(x) = v.parse() { s.explore_max = x; },
             "trash_items" => if let Some(list) = parse_list(v) { s.trash_items = list; },
@@ -208,6 +228,11 @@ pub fn describe(s: &Settings) -> Vec<String> {
         format!("elytra_firework_interval={}", s.elytra_firework_interval),
         format!("build_reach={}", s.build_reach),
         format!("farm_radius={}", s.farm_radius),
+        format!("replant_crops={}", s.replant_crops),
+        format!("replant_nether_wart={}", s.replant_nether_wart),
+        format!("farm_max_scan_size={}", s.farm_max_scan_size),
+        format!("farm_wait_for_growth={}", s.farm_wait_for_growth),
+        format!("notification_on_farm_fail={}", s.notification_on_farm_fail),
         format!("explore_min={}", s.explore_min),
         format!("explore_max={}", s.explore_max),
         format!("trash_items={}", s.trash_items.join(",")),
@@ -250,6 +275,11 @@ pub fn set_key(key: &str, value: &str) -> bool {
         "elytra_firework_interval" => if let Ok(x) = value.parse() { cur.elytra_firework_interval = x; } else { return true; },
         "build_reach" => if let Ok(x) = value.parse() { cur.build_reach = x; } else { return true; },
         "farm_radius" => if let Ok(x) = value.parse() { cur.farm_radius = x; } else { return true; },
+        "replant_crops" => cur.replant_crops = value == "true",
+        "replant_nether_wart" => cur.replant_nether_wart = value == "true",
+        "farm_max_scan_size" => if let Ok(x) = value.parse() { cur.farm_max_scan_size = x; } else { return true; },
+        "farm_wait_for_growth" => cur.farm_wait_for_growth = value == "true",
+        "notification_on_farm_fail" => cur.notification_on_farm_fail = value == "true",
         "explore_min" => if let Ok(x) = value.parse() { cur.explore_min = x; } else { return true; },
         "explore_max" => if let Ok(x) = value.parse() { cur.explore_max = x; } else { return true; },
         "trash_items" => if let Some(l) = parse_list(value) { cur.trash_items = l; },
@@ -276,6 +306,10 @@ pub fn toggle_key(key: &str) -> bool {
         "fall_protection" => !cur.fall_protection,
         "auto_tool" => !cur.auto_tool,
         "auto_drop_junk" => !cur.auto_drop_junk,
+        "replant_crops" => !cur.replant_crops,
+        "replant_nether_wart" => !cur.replant_nether_wart,
+        "farm_wait_for_growth" => !cur.farm_wait_for_growth,
+        "notification_on_farm_fail" => !cur.notification_on_farm_fail,
         "avoid_mobs" => !cur.avoid_mobs,
         "render_path" => !cur.render_path,
         "render_trail" => !cur.render_trail,

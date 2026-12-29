@@ -475,6 +475,117 @@ impl<'a> World<'a> {
         None
     }
 
+    /// Baritone-style `WorldScanner` over a farm region: collects every block in the horizontal
+    /// circle `radius_xz` around `center` (and `radius_y` vertically) whose block state matches
+    /// one of `targets`. Only columns the client already holds are read. Columns are visited
+    /// nearest-first, and the result is capped at `max_results` matched blocks (Baritone
+    /// `farmMaxScanSize`). `max_cells` bounds the total block-state reads per scan.
+    pub fn scan_region(
+        &mut self,
+        center: Pos,
+        targets: &[String],
+        radius_xz: i32,
+        radius_y: i32,
+        max_results: usize,
+        max_cells: usize,
+    ) -> Vec<Pos> {
+        let mut found: Vec<Pos> = Vec::new();
+        if targets.is_empty() || max_results == 0 || radius_xz < 0 {
+            return found;
+        }
+        let cx = center[0];
+        let cy = center[1];
+        let cz = center[2];
+        let r2 = (radius_xz as i64) * (radius_xz as i64);
+
+        let mut all_columns: Vec<(i32, i32, i64)> = Vec::new();
+        for dx in -radius_xz..=radius_xz {
+            for dz in -radius_xz..=radius_xz {
+                let d2 = (dx as i64) * (dx as i64) + (dz as i64) * (dz as i64);
+                if d2 <= r2 {
+                    all_columns.push((cx + dx, cz + dz, d2));
+                }
+            }
+        }
+        all_columns.sort_by_key(|c| c.2);
+        let columns: Vec<(i32, i32)> = all_columns.iter().map(|c| (c.0, c.1)).collect();
+        let loaded = self
+            .column_loaded(&columns)
+            .unwrap_or_else(|| columns.iter().copied().collect());
+
+        let mut ys: Vec<i32> = Vec::with_capacity((radius_y * 2 + 1) as usize);
+        ys.push(0);
+        for d in 1..=radius_y {
+            ys.push(d);
+            ys.push(-d);
+        }
+
+        let mut state_names: HashMap<u32, Option<String>> = HashMap::new();
+        let mut cells = 0usize;
+        let mut batch: Vec<Pos> = Vec::with_capacity(4096);
+        let mut batch_done = false;
+
+        for (x, z) in columns {
+            if !loaded.contains(&(x, z)) {
+                continue;
+            }
+            for &dy in &ys {
+                batch.push([x, cy + dy, z]);
+                if batch.len() >= 4096 {
+                    Self::scan_batch(self.host, &batch, targets, &mut state_names, &mut found, &mut cells, max_results, max_cells);
+                    batch.clear();
+                    if found.len() >= max_results || cells >= max_cells {
+                        batch_done = true;
+                        break;
+                    }
+                }
+            }
+            if batch_done {
+                break;
+            }
+        }
+        if !batch.is_empty() && found.len() < max_results && cells < max_cells {
+            Self::scan_batch(self.host, &batch, targets, &mut state_names, &mut found, &mut cells, max_results, max_cells);
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_batch(
+        host: &dyn ClientHost,
+        positions: &[Pos],
+        targets: &[String],
+        state_names: &mut HashMap<u32, Option<String>>,
+        found: &mut Vec<Pos>,
+        cells: &mut usize,
+        max_results: usize,
+        max_cells: usize,
+    ) {
+        let Some(ids) = host.client_block_states(positions) else {
+            *cells = max_cells;
+            return;
+        };
+        for (p, id) in positions.iter().zip(ids.into_iter()) {
+            if found.len() >= max_results || *cells >= max_cells {
+                break;
+            }
+            let Some(id) = id else { continue };
+            *cells += 1;
+            let name = if let Some(cached) = state_names.get(&id) {
+                cached.clone()
+            } else {
+                let state = host.block_state_from_id(id);
+                let n = state.and_then(|s| host.block_state_string(s));
+                state_names.insert(id, n.clone());
+                n
+            };
+            let Some(name) = name else { continue };
+            if matches_target_ext(host, &name, targets) {
+                found.push(*p);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_block_batch(
         &mut self,

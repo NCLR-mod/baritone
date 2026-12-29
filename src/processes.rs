@@ -27,8 +27,17 @@ pub enum Proc {
     Farm {
         center: Pos,
         radius: i32,
-        cursor: usize,
+        /// Cooldown ticks after a break/plant/bonemeal action.
         tick_wait: u32,
+        /// Candidate blocks from the last region scan (Harvest crops plus farmland,
+        /// jungle_log and, when enabled, soul_sand), as in Baritone's FarmProcess.
+        locations: Vec<Pos>,
+        /// `State::tick` of that scan; 0 means "never scanned yet".
+        scanned_tick: u64,
+        /// Targets whose path could not be planned in this scan cycle.
+        unreachable: Vec<Pos>,
+        /// Consecutive ticks spent walking without finishing the target.
+        stuck_ticks: u32,
     },
     Explore {
         origin: Pos,
@@ -162,7 +171,13 @@ impl ProcessStack {
                 ),
                 Proc::Follow { name } => format!("follow({name})"),
                 Proc::Build { positions, idx, .. } => format!("build({}/{})", idx, positions.len()),
-                Proc::Farm { .. } => "farm".to_string(),
+                Proc::Farm { tick_wait, locations, stuck_ticks, .. } => {
+                    let mut s = format!("farm(locs={}", locations.len());
+                    if *tick_wait > 0 { s.push_str(&format!(" wait={tick_wait}")); }
+                    if *stuck_ticks > 0 { s.push_str(&format!(" stuck={stuck_ticks}")); }
+                    s.push(')');
+                    s
+                }
                 Proc::Explore { legs, .. } => format!("explore(leg {legs})"),
                 Proc::Elytra { remaining, .. } => format!("elytra({remaining})"),
                 Proc::Tunnel { dir, len, done, .. } => format!("tunnel(dir={dir} {done}/{len})"),
